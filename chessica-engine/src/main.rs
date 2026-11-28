@@ -13,6 +13,9 @@ use std::time::Instant;
 use log::LevelFilter;
 use simplelog::{CombinedLogger, Config, WriteLogger};
 use chessica_engine::uci::UciSession;
+use chessica_engine::search::{format_score, Search, TranspositionTable};
+
+const MAX_EVAL_DEPTH: usize = 30;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -83,6 +86,25 @@ fn main() {
                             duration.as_secs_f32()
                         );
                     }
+                }
+                "eval" => {
+                    if args.len() != 4 {
+                        println!("Usage: eval <max_depth> <fen>");
+                        exit(-1);
+                    }
+                    let max_depth: usize = match args[2].parse() {
+                        Ok(d) if (1..=MAX_EVAL_DEPTH).contains(&d) => d,
+                        _ => {
+                            println!("Error: max_depth must be between 1 and {}", MAX_EVAL_DEPTH);
+                            exit(-1);
+                        }
+                    };
+                    let board = Board::parse_fen(&args[3]).expect("Invalid fen");
+                    let mut tt = TranspositionTable::new(24);
+                    let mut search = Search::new(max_depth);
+                    search.search(&board, &mut tt);
+                    let score = search.get_score().expect("search should always produce a score");
+                    println!("{}", format_score(score, board.side_to_move()));
                 }
                 _ => {
                     println!("Unknown command: {}", command);

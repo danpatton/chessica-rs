@@ -3,8 +3,49 @@ use itertools::Itertools;
 use rand::prelude::StdRng;
 use rand::{Rng, SeedableRng};
 use chessica::board::Board;
-use chessica::Move;
+use chessica::{Move, Side};
 use crate::search::Score::{LowerBound, UpperBound, Exact};
+
+/// Score for the side to move having been checkmated, at the node where it happens.
+/// A mate found `ply` half-moves from the root scores `MATE - ply` (for the side delivering
+/// it), so that quicker mates are preferred and the distance can be recovered.
+pub const MATE: i16 = 30_000;
+/// Upper bound on search ply (main search + qsearch); scores within this distance of `MATE`
+/// are mate scores.
+pub const MAX_PLY: i16 = 1_000;
+
+fn is_mate_score(score: i16) -> bool {
+    (MATE - MAX_PLY..=MATE).contains(&score.abs())
+}
+
+/// Root-relative mate scores are converted to node-relative ones before being stored in the
+/// transposition table, since the same position can be reached at different plies.
+fn score_to_tt(score: i16, ply: i16) -> i16 {
+    if !is_mate_score(score) { score } else if score > 0 { score + ply } else { score - ply }
+}
+
+fn score_from_tt(score: i16, ply: i16) -> i16 {
+    if !is_mate_score(score) { score } else if score > 0 { score - ply } else { score + ply }
+}
+
+/// Formats a negamax score (relative to `side_to_move`) from white's point of view, e.g.
+/// `+1.25`, `-0.40`, `0.00`, or in Lichess notation `#3` (white mates in 3) / `#-3` (black mates
+/// in 3). A side that has already been checkmated is `#-0` (white) / `#0` (black).
+pub fn format_score(score: i16, side_to_move: Side) -> String {
+    let score = match side_to_move {
+        Side::White => score,
+        Side::Black => -score
+    };
+    if is_mate_score(score) {
+        let plies = MATE - score.abs();
+        let moves = (plies + 1) / 2;
+        let sign = if score > 0 { "" } else { "-" };
+        format!("#{}{}", sign, moves)
+    } else {
+        let sign = if score > 0 { "+" } else if score < 0 { "-" } else { "" };
+        format!("{}{}.{:02}", sign, score.abs() / 100, score.abs() % 100)
+    }
+}
 
 #[derive(Debug, Copy, Clone)]
 pub enum Score {
@@ -64,7 +105,7 @@ impl TranspositionTable {
         }
     }
 
-    fn put(&mut self, position: &Board, depth: u8, score: TTScore) {
+    fn put(&mut self, position: &Board, depth: u8, ply: i16, score: TTScore) {
         let idx = position.hash() as usize % self.size;
         let entry = &mut self.entries[idx];
         if entry.position_hash == position.hash() && depth < entry.depth {
@@ -72,18 +113,29 @@ impl TranspositionTable {
         }
         entry.position_hash = position.hash();
         entry.depth = depth;
-        entry.score = score;
+        entry.score = match score {
+            TTScore::Alpha(s) => TTScore::Alpha(score_to_tt(s, ply)),
+            TTScore::Beta(s, m) => TTScore::Beta(score_to_tt(s, ply), m),
+            TTScore::Pv(s, m) => TTScore::Pv(score_to_tt(s, ply), m),
+            TTScore::None => TTScore::None
+        };
     }
 
-    fn get(&self, position: &Board, depth: u8, alpha: i16, beta: i16) -> Option<Score> {
+    fn get(&self, position: &Board, depth: u8, ply: i16, alpha: i16, beta: i16) -> Option<Score> {
         let idx = position.hash() as usize % self.size;
         let entry = &self.entries[idx];
         if entry.depth >= depth && entry.position_hash == position.hash() {
             return match entry.score {
-                TTScore::Pv(score, _) => Some(Exact(score)),
-                TTScore::Alpha(score) if score <= alpha => Some(UpperBound(score)),
-                TTScore::Beta(score, _) if score >= beta => Some(LowerBound(score)),
-                _ => None
+                TTScore::Pv(score, _) => Some(Exact(score_from_tt(score, ply))),
+                TTScore::Alpha(score) => {
+                    let score = score_from_tt(score, ply);
+                    if score <= alpha { Some(UpperBound(score)) } else { None }
+                },
+                TTScore::Beta(score, _) => {
+                    let score = score_from_tt(score, ply);
+                    if score >= beta { Some(LowerBound(score)) } else { None }
+                },
+                TTScore::None => None
             }
         }
         None
@@ -126,6 +178,7 @@ pub struct Search {
     q_cutoff_count: u32,
     tt_hit_count: u32,
     last_pv: Vec<Move>,
+    last_score: Option<i16>,
     pv_table: Vec<Vec<Move>>,
     rng_seed: u64,
     rng: StdRng
@@ -148,20 +201,21 @@ impl Search {
             q_cutoff_count: 0,
             tt_hit_count: 0,
             last_pv: vec![],
+            last_score: None,
             pv_table,
             rng_seed,
             rng: StdRng::seed_from_u64(rng_seed)
         }
     }
 
-    fn _eval(&mut self, board: &Board) -> i16 {
+    fn _eval(&mut self, board: &Board, ply: i16) -> i16 {
         self.eval_count += 1;
 
         // TODO: work out how to use traits (?) to make eval function pluggable
 
         if board.is_in_check() && board.legal_moves().is_empty() {
             // checkmate!
-            return -30_000;
+            return -(MATE - ply);
         }
         else if board.is_draw_by_threefold_repetition() {
             return 0;
@@ -187,13 +241,13 @@ impl Search {
         board.is_draw_by_threefold_repetition() || board.is_draw_by_fifty_move_rule()
     }
 
-    fn _qsearch(&mut self, board: &mut Board, alpha: i16, beta: i16) -> Score {
+    fn _qsearch(&mut self, board: &mut Board, ply: i16, alpha: i16, beta: i16) -> Score {
         let in_check = board.is_in_check();
 
         let mut alpha = alpha;
         let mut is_pv = false;
 
-        let stand_pat_score = self._eval(board);
+        let stand_pat_score = self._eval(board, ply);
         if !board.is_in_check() {
             if stand_pat_score > alpha {
                 is_pv = true;
@@ -238,7 +292,7 @@ impl Search {
 
         for &move_ in moves.iter() {
             board.push(&move_);
-            let score = -self._qsearch(board, -beta, -alpha);
+            let score = -self._qsearch(board, ply + 1, -beta, -alpha);
             board.pop();
             match score {
                 LowerBound(score) => {
@@ -276,7 +330,7 @@ impl Search {
     fn _search(&mut self, board: &mut Board, tt: &mut TranspositionTable, depth: usize, pv_idx: usize, alpha: i16, beta: i16) -> Score {
 
         if depth == 0 {
-            return self._qsearch(board, alpha, beta);
+            return self._qsearch(board, pv_idx as i16, alpha, beta);
         }
 
         // a draw ends the game, however much depth is left, *except* at the root:
@@ -292,7 +346,8 @@ impl Search {
             }
         }
 
-        if let Some(tt_score) = tt.get(board, depth as u8, alpha, beta) {
+        let ply = pv_idx as i16;
+        if let Some(tt_score) = tt.get(board, depth as u8, ply, alpha, beta) {
             self.tt_hit_count += 1;
             self.pv_table[pv_idx].truncate(0);
             if let Some(pv_move) = tt.get_pv_move(board) {
@@ -304,7 +359,7 @@ impl Search {
         let mut moves = board.legal_moves();
         if moves.is_empty() {
             self.pv_table[pv_idx].truncate(0);
-            let score = if board.is_in_check() { -30_000 } else { 0 };
+            let score = if board.is_in_check() { -(MATE - ply) } else { 0 };
             return Exact(score);
         }
 
@@ -344,7 +399,7 @@ impl Search {
                     // will never get the chance to play it since our opponent will never make the
                     // move that led to this position
                     self.cutoff_count += 1;
-                    tt.put(board, depth as u8, TTScore::Beta(score, move_));
+                    tt.put(board, depth as u8, ply, TTScore::Beta(score, move_));
                     return LowerBound(score);
                 },
                 UpperBound(_) => {
@@ -364,7 +419,7 @@ impl Search {
             if alpha >= beta {
                 self.cutoff_count += 1;
                 let score = LowerBound(beta);
-                tt.put(board, depth as u8, TTScore::Beta(beta, move_));
+                tt.put(board, depth as u8, ply, TTScore::Beta(beta, move_));
                 return score;
             }
         }
@@ -378,11 +433,11 @@ impl Search {
                 let pv_tail = &tail[0];
                 pv.extend(pv_tail.iter());
             }
-            tt.put(board, depth as u8, TTScore::Pv(alpha, pv_move));
+            tt.put(board, depth as u8, ply, TTScore::Pv(alpha, pv_move));
             Exact(alpha)
         }
         else {
-            tt.put(board, depth as u8, TTScore::Alpha(alpha));
+            tt.put(board, depth as u8, ply, TTScore::Alpha(alpha));
             UpperBound(alpha)
         };
 
@@ -395,7 +450,10 @@ impl Search {
             let search_depth = i + 1;
             let alpha = -i16::MAX;
             let beta = i16::MAX;
-            self._search(&mut board, tt, search_depth, 0, alpha, beta);
+            // the root always has a full window, so its score is exact
+            if let Exact(score) = self._search(&mut board, tt, search_depth, 0, alpha, beta) {
+                self.last_score = Some(score);
+            }
             self.last_pv = self.pv_table[0].clone();
             for i in 0..self.max_depth {
                 self.pv_table[i].truncate(0);
@@ -407,6 +465,11 @@ impl Search {
     pub fn get_pv(&self) -> Vec<Move> {
         self.last_pv.clone()
     }
+
+    /// The root score from the last completed iteration, relative to the side to move
+    pub fn get_score(&self) -> Option<i16> {
+        self.last_score
+    }
 }
 
 
@@ -415,17 +478,17 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
-    #[test_case("kr5r/p7/8/8/8/1R2Q3/6q1/KR6 w - - 0 1", 3, "e3a7" ; "mate in two #1")]
-    #[test_case("4rrk1/pppb4/7p/3P2pq/3Q4/P5P1/1PP2nKP/R3RNN1 b - - 0 1", 5, "d7h3" ; "mate in three #1")]
-    #[test_case("r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1", 5, "f6a6" ; "mate in three #2")]
-    #[test_case("2r3k1/p4p2/3Rp2p/1p2P1pK/8/1P4P1/P3Q2P/1q6 b - - 0 1", 5, "b1g6" ; "mate in three #3")]
-    #[test_case("1k5r/pP3ppp/3p2b1/1BN1n3/1Q2P3/P1B5/KP3P1P/7q w - - 1 0", 5, "c5a6" ; "mate in three #4")]
-    #[test_case("3r4/pR2N3/2pkb3/5p2/8/2B5/qP3PPP/4R1K1 w - - 1 0", 5, "c3e5" ; "mate in three #5")]
-    #[test_case("R6R/1r3pp1/4p1kp/3pP3/1r2qPP1/7P/1P1Q3K/8 w - - 1 0", 5, "f4f5" ; "mate in three #6")]
-    #[test_case("4r1k1/5bpp/2p5/3pr3/8/1B3pPq/PPR2P2/2R2QK1 b - - 0 1", 5, "e5e1" ; "mate in three #7")]
-    #[test_case("2r5/2p2k1p/pqp1RB2/2r5/PbQ2N2/1P3PP1/2P3P1/4R2K w - - 1 0", 5, "e6e7" ; "mate in three #8")]
+    #[test_case("kr5r/p7/8/8/8/1R2Q3/6q1/KR6 w - - 0 1", 3, "e3a7", "#2" ; "mate in two #1")]
+    #[test_case("4rrk1/pppb4/7p/3P2pq/3Q4/P5P1/1PP2nKP/R3RNN1 b - - 0 1", 5, "d7h3", "#-3" ; "mate in three #1")]
+    #[test_case("r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1", 5, "f6a6", "#3" ; "mate in three #2")]
+    #[test_case("2r3k1/p4p2/3Rp2p/1p2P1pK/8/1P4P1/P3Q2P/1q6 b - - 0 1", 5, "b1g6", "#-3" ; "mate in three #3")]
+    #[test_case("1k5r/pP3ppp/3p2b1/1BN1n3/1Q2P3/P1B5/KP3P1P/7q w - - 1 0", 5, "c5a6", "#3" ; "mate in three #4")]
+    #[test_case("3r4/pR2N3/2pkb3/5p2/8/2B5/qP3PPP/4R1K1 w - - 1 0", 5, "c3e5", "#3" ; "mate in three #5")]
+    #[test_case("R6R/1r3pp1/4p1kp/3pP3/1r2qPP1/7P/1P1Q3K/8 w - - 1 0", 5, "f4f5", "#3" ; "mate in three #6")]
+    #[test_case("4r1k1/5bpp/2p5/3pr3/8/1B3pPq/PPR2P2/2R2QK1 b - - 0 1", 5, "e5e1", "#-3" ; "mate in three #7")]
+    #[test_case("2r5/2p2k1p/pqp1RB2/2r5/PbQ2N2/1P3PP1/2P3P1/4R2K w - - 1 0", 5, "e6e7", "#3" ; "mate in three #8")]
     // #[test_case("3rr1k1/pp3ppp/3b4/2p5/2Q5/6qP/PPP1B1P1/R1B2K1R b - - 0 1", 7, "g3e1" ; "mate in four #1")]
-    fn test_finds_mate(initial_fen: &str, max_depth: usize, uci_move: &str) {
+    fn test_finds_mate(initial_fen: &str, max_depth: usize, uci_move: &str, eval: &str) {
         const TT_BITS: u8 = 24;
         let board = Board::parse_fen(initial_fen).unwrap();
         let mut tt = TranspositionTable::new(TT_BITS);
@@ -442,6 +505,54 @@ mod tests {
             Some(move_) => assert_eq!(move_.to_uci_string(), uci_move),
             None => assert!(false)
         }
+        assert_eq!(format_score(search.get_score().unwrap(), board.side_to_move()), eval);
+    }
+
+    #[test_case(0, Side::White, "0.00")]
+    #[test_case(125, Side::White, "+1.25")]
+    #[test_case(125, Side::Black, "-1.25")]
+    #[test_case(-40, Side::White, "-0.40")]
+    #[test_case(-7, Side::Black, "+0.07")]
+    #[test_case(MATE - 1, Side::White, "#1" ; "white mates in one")]
+    #[test_case(MATE - 1, Side::Black, "#-1" ; "black mates in one")]
+    #[test_case(MATE - 5, Side::White, "#3" ; "white mates in three")]
+    #[test_case(-(MATE - 4), Side::White, "#-2" ; "white is mated in two")]
+    #[test_case(-(MATE - 4), Side::Black, "#2" ; "black is mated in two")]
+    #[test_case(-MATE, Side::White, "#-0" ; "white is checkmated")]
+    #[test_case(-MATE, Side::Black, "#0" ; "black is checkmated")]
+    fn test_format_score(score: i16, side_to_move: Side, expected: &str) {
+        assert_eq!(format_score(score, side_to_move), expected);
+    }
+
+    #[test_case("kr5r/p7/8/8/8/1R2Q3/6q1/KR6 w - - 0 1", 3, "#1" ; "mate in two #1")]
+    #[test_case("4rrk1/pppb4/7p/3P2pq/3Q4/P5P1/1PP2nKP/R3RNN1 b - - 0 1", 5, "#-2" ; "mate in three #1")]
+    #[test_case("r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1", 5, "#2" ; "mate in three #2")]
+    fn test_mate_distance_survives_tt_hits(fen: &str, max_depth: usize, eval_after_move: &str) {
+        // after playing the mating move, the position is in the transposition table from the
+        // first search, but stored one ply from the root: reading it back at the new root
+        // must give a mate that is one move closer
+        let mut board = Board::parse_fen(fen).unwrap();
+        let mut tt = TranspositionTable::new(20);
+        let mut search = Search::new(max_depth);
+        let best_move = search.search(&board, &mut tt).unwrap();
+        board.push(&best_move);
+        let mut search = Search::new(1);
+        search.search(&board, &mut tt);
+        assert_eq!(format_score(search.get_score().unwrap(), board.side_to_move()), eval_after_move);
+    }
+
+    #[test]
+    fn test_scores_checkmated_and_stalemated_roots() {
+        let mut tt = TranspositionTable::new(16);
+        let mated = Board::parse_fen("R5k1/5ppp/8/8/8/8/8/6K1 b - - 0 1").unwrap();
+        let mut search = Search::new(3);
+        assert!(search.search(&mated, &mut tt).is_none());
+        assert_eq!(format_score(search.get_score().unwrap(), mated.side_to_move()), "#0");
+
+        let stalemated = Board::parse_fen("k7/8/1Q6/8/8/8/8/6K1 b - - 0 1").unwrap();
+        let mut search = Search::new(3);
+        assert!(search.search(&stalemated, &mut tt).is_none());
+        assert_eq!(format_score(search.get_score().unwrap(), stalemated.side_to_move()), "0.00");
     }
 
     #[test]
