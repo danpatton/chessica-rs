@@ -438,71 +438,43 @@ mod tests {
 
     #[test]
     fn test_avoids_draw_by_threefold_repetition_when_ahead() {
-        // white is up a knight
-        let mut board = Board::parse_fen("5k2/3R4/8/3N1p1p/8/6KP/3r1P2/8 w - - 2 62").unwrap();
+        // white is up a knight, and both sides have a reversible waiting move
+        const FEN: &str = "1r5k/6pp/8/3N4/4K3/8/6PP/6R1 w - - 0 1";
+        const SHUFFLE_MOVE: &str = "g1f1";
+        const SHUFFLE_CYCLE: [&str; 4] = [SHUFFLE_MOVE, "h8g8", "f1g1", "g8h8"];
 
-        // white moves king from g3 to f3
+        // the shuffling move has to be tempting in the first place, or this test
+        // would pass even if repetition detection were broken
+        {
+            let board = Board::parse_fen(FEN).unwrap();
+            let mut search = Search::new(5);
+            let mut tt = TranspositionTable::new(20);
+            let best_move = search.search(&board, &mut tt).expect("should find a move");
+            assert_eq!(best_move.to_uci_string(), SHUFFLE_MOVE);
+        }
+
+        // white shuffles, black shuffles back: same position, but now seen twice
+        let mut board = Board::parse_fen(FEN).unwrap();
+        for uci_move in SHUFFLE_CYCLE {
+            board.push_uci(uci_move).unwrap();
+        }
+        assert!(board.to_fen_string().starts_with("1r5k/6pp/8/3N4/4K3/8/6PP/6R1 w"));
+
+        // white is winning, so should now avoid the repetition
         {
             let mut search = Search::new(5);
             let mut tt = TranspositionTable::new(20);
-            match search.search(&board, &mut tt) {
-                Some(best_move) => {
-                    assert_eq!(best_move.to_uci_string(), "g3f3");
-                    board.push(&best_move);
-                }
-                None => assert!(false)
-            };
+            let best_move = search.search(&board, &mut tt).expect("should find a move");
+            assert_ne!(best_move.to_uci_string(), SHUFFLE_MOVE);
         }
 
-        // black moves rook from d2 to d4
-        board.push_uci("d2d4").unwrap();
-
-        // white moves king back from f3 to g3
-        {
-            let mut search = Search::new(5);
-            let mut tt = TranspositionTable::new(20);
-            match search.search(&board, &mut tt) {
-                Some(best_move) => {
-                    assert_eq!(best_move.to_uci_string(), "f3g3");
-                    board.push(&best_move);
-                }
-                None => assert!(false)
-            };
+        // and the draw really was there to be taken
+        let mut board = Board::parse_fen(FEN).unwrap();
+        for _ in 0..2 {
+            for uci_move in SHUFFLE_CYCLE {
+                board.push_uci(uci_move).unwrap();
+            }
         }
-
-        // black moves rook back from d4 to d2
-        board.push_uci("d4d2").unwrap();
-
-        // *** we are now in the same position we started in ***
-
-        // white moves king from g3 to f3 again
-        {
-            let mut search = Search::new(5);
-            let mut tt = TranspositionTable::new(20);
-            match search.search(&board, &mut tt) {
-                Some(best_move) => {
-                    assert_eq!(best_move.to_uci_string(), "g3f3");
-                    board.push(&best_move);
-                }
-                None => assert!(false)
-            };
-        }
-
-        // black moves rook from d2 to d4 again (playing for a draw by repetition, since they are down a knight)
-        board.push_uci("d2d4").unwrap();
-
-        // if white now moves king from f3 to g3 again, black will simply move their rook from d4 back to d2, and claim draw by repetition
-        // so instead, white moves king from f3 to e2
-        {
-            let mut search = Search::new(5);
-            let mut tt = TranspositionTable::new(20);
-            match search.search(&board, &mut tt) {
-                Some(best_move) => {
-                    assert_eq!(best_move.to_uci_string(), "f3e2");
-                    board.push(&best_move);
-                }
-                None => assert!(false)
-            };
-        }
+        assert!(board.is_draw_by_threefold_repetition());
     }
 }

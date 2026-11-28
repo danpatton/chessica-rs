@@ -43,7 +43,7 @@ impl PstEvaluator {
     }
 
     fn side_score(&self, side: Side, game_phase: i32) -> i16 {
-        let mg_phase = game_phase.max(24);
+        let mg_phase = game_phase.min(24);
         let eg_phase = 24 - mg_phase;
         let mg_score = self.mg_score[side] as i32;
         let eg_score = self.eg_score[side] as i32;
