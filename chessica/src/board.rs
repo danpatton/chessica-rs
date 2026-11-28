@@ -693,9 +693,7 @@ impl Board {
             self.full_move_number += 1;
         }
         let hash_count = self.hash_history.push(self.hash());
-        if hash_count >= 3 {
-            self.is_threefold_repetition = true;
-        }
+        self.is_threefold_repetition = hash_count >= 3;
     }
 
     pub fn pop(&mut self) {
@@ -1505,5 +1503,31 @@ mod tests {
         let move_ = board.get_uci_move(uci_move).unwrap();
         let score = board.static_exchange_score(move_);
         assert_eq!(score, expected_score);
+    }
+
+    #[test]
+    fn test_threefold_repetition_flag_is_not_sticky() {
+        let mut board = Board::parse_fen("1r5k/6pp/8/3N4/4K3/8/6PP/6R1 w - - 0 1").unwrap();
+        let shuffle = ["g1f1", "h8g8", "f1g1", "g8h8"];
+
+        // one cycle: the position has been seen twice, not three times
+        for uci_move in shuffle {
+            board.push_uci(uci_move).unwrap();
+        }
+        assert!(!board.is_draw_by_threefold_repetition());
+
+        // second cycle: now it is a draw
+        for uci_move in shuffle {
+            board.push_uci(uci_move).unwrap();
+        }
+        assert!(board.is_draw_by_threefold_repetition());
+
+        // moving on from a drawn position does not make the new position a draw
+        board.push_uci("e4f5").unwrap();
+        assert!(!board.is_draw_by_threefold_repetition());
+
+        // and unwinding restores the flag
+        board.pop();
+        assert!(board.is_draw_by_threefold_repetition());
     }
 }

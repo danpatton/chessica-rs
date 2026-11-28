@@ -179,6 +179,14 @@ impl Search {
         board.get_pst_negamax_score() + perturbation
     }
 
+    /// A drawn position ends the game immediately, so it is worth 0 however much
+    /// depth is left. Deliberately never cached: both draw rules depend on the game
+    /// history, which the zobrist key does not include, so the same position reached
+    /// by a different path may not be a draw at all.
+    fn _is_draw(board: &Board) -> bool {
+        board.is_draw_by_threefold_repetition() || board.is_draw_by_fifty_move_rule()
+    }
+
     fn _qsearch(&mut self, board: &mut Board, alpha: i16, beta: i16) -> Score {
         let in_check = board.is_in_check();
 
@@ -205,6 +213,11 @@ impl Search {
                 return Exact(0)
             }
             return Exact(stand_pat_score);
+        }
+
+        // no captures to search: the game is already over
+        if Self::_is_draw(board) {
+            return Exact(0);
         }
 
         if !in_check {
@@ -264,6 +277,19 @@ impl Search {
 
         if depth == 0 {
             return self._qsearch(board, alpha, beta);
+        }
+
+        // a draw ends the game, however much depth is left, *except* at the root:
+        // the side to move there can decline the draw and play on, and since search()
+        // takes its move from the root's pv, we need to make sure it gets populated
+        let is_root = pv_idx == 0;
+        if !is_root && Self::_is_draw(board) {
+            // checkmate on the same move takes precedence over a repetition claim
+            let is_mate = board.is_in_check() && board.legal_moves().is_empty();
+            if !is_mate {
+                self.pv_table[pv_idx].truncate(0);
+                return Exact(0);
+            }
         }
 
         if let Some(tt_score) = tt.get(board, depth as u8, alpha, beta) {
@@ -476,5 +502,26 @@ mod tests {
             }
         }
         assert!(board.is_draw_by_threefold_repetition());
+    }
+
+    #[test]
+    fn test_scores_a_repetition_as_a_draw_even_with_depth_left() {
+        // the same position three times: white shuffles, black shuffles back
+        let mut board = Board::parse_fen("1r5k/6pp/8/3N4/4K3/8/6PP/6R1 w - - 0 1").unwrap();
+        for _ in 0..2 {
+            for uci_move in ["g1f1", "h8g8", "f1g1", "g8h8"] {
+                board.push_uci(uci_move).unwrap();
+            }
+        }
+        assert!(board.is_draw_by_threefold_repetition());
+
+        // depth is left over, so this cannot be caught by the depth-0 eval.
+        // pv_idx > 0: the root is exempt, see _search
+        let mut search = Search::new(5);
+        let mut tt = TranspositionTable::new(20);
+        match search._search(&mut board, &mut tt, 3, 1, -i16::MAX, i16::MAX) {
+            Exact(score) => assert_eq!(score, 0),
+            other => panic!("expected an exact draw score, got {:?}", other)
+        }
     }
 }
